@@ -1,0 +1,7 @@
+{
+  "id": "custom.jiosaavn.bridge",
+  "name": "JioSaavn 320kbps Bridge",
+  "version": "1.0.0",
+  "main": "provider.js",
+  "description": "Direct 320kbps streaming via custom Render bridge"
+}
