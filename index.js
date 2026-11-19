@@ -8,16 +8,14 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 
-// मल्टी-प्रोवाइडर बैकअप लिस्ट (Piped और Invidious दोनों)
-const PROVIDERS = [
-  { type: 'piped', url: 'https://pipedapi.kavin.rocks' },
-  { type: 'piped', url: 'https://api.piped.projectsegfau.lt' },
-  { type: 'piped', url: 'https://pipedapi.adminforge.de' },
-  { type: 'invidious', url: 'https://inv.nadeko.net' },
-  { type: 'invidious', url: 'https://invidious.nerdvpn.de' }
+// मल्टी-प्रोवाइडर JioSaavn API बैकअप लिस्ट (ताकि एक डाउन हो तो दूसरा काम करे)
+const SAAVN_APIS = [
+  'https://saavn.dev/api',
+  'https://jiosaavn-api-privatecvc2.vercel.app',
+  'https://saavn-api-ts.vercel.app/api'
 ];
 
-// तेज़ रिस्पॉन्स के लिए सिंपल कैश (Cache)
+// तेज़ रिस्पॉन्स के लिए इन-मेमोरी कैश
 const cache = new Map();
 const CACHE_TTL = 1000 * 60 * 30; // 30 मिनट
 
@@ -35,104 +33,78 @@ function setCache(key, data) {
   cache.set(key, { data, expiry: Date.now() + CACHE_TTL });
 }
 
-// हेल्थ चेक
+// 1. सर्वर स्टेटस
 app.get('/', (req, res) => {
   res.json({
     status: 'Online',
-    service: 'ArchiveTune Bridge Pro',
-    endpoints: ['/search?q=', '/stream/:videoId', '/play/:videoId']
+    service: 'ArchiveTune JioSaavn Engine',
+    endpoints: ['/search?q=', '/stream/:songId', '/play/:songId']
   });
 });
 
-// 1. सर्च एंडपॉइंट (Unified Format)
+// 2. गाना सर्च करने का एंडपॉइंट
 app.get('/search', async (req, res) => {
   const query = req.query.q;
   if (!query) return res.status(400).json({ error: 'Query parameter "q" missing' });
 
-  const cacheKey = `search_${query.toLowerCase()}`;
+  const cacheKey = `search_${query.toLowerCase().trim()}`;
   const cached = getCache(cacheKey);
   if (cached) return res.json(cached);
 
-  for (const provider of PROVIDERS) {
+  for (const baseUrl of SAAVN_APIS) {
     try {
-      if (provider.type === 'piped') {
-        const { data } = await axios.get(`${provider.url}/search`, {
-          params: { q: query, filter: 'music_songs' },
-          timeout: 5000
-        });
-        const items = (data.items || []).map(item => ({
-          videoId: item.url ? item.url.split('v=')[1] : null,
-          title: item.title,
-          artist: item.uploaderName,
-          duration: item.duration,
-          thumbnail: item.thumbnail
-        })).filter(i => i.videoId);
+      const { data } = await axios.get(`${baseUrl}/search/songs`, {
+        params: { query: query, limit: 15 },
+        timeout: 6000
+      });
 
-        if (items.length > 0) {
-          setCache(cacheKey, items);
-          return res.json(items);
-        }
-      } else if (provider.type === 'invidious') {
-        const { data } = await axios.get(`${provider.url}/api/v1/search`, {
-          params: { q: query, type: 'video' },
-          timeout: 5000
-        });
-        const items = (data || []).map(item => ({
-          videoId: item.videoId,
-          title: item.title,
-          artist: item.author,
-          duration: item.lengthSeconds,
-          thumbnail: item.videoThumbnails?.[0]?.url || ''
-        })).filter(i => i.videoId);
+      const rawResults = data?.data?.results || data?.results || [];
+      if (rawResults.length > 0) {
+        const songs = rawResults.map(song => ({
+          videoId: song.id, // ArchiveTune कम्पैटिबिलिटी के लिए ID को videoId नाम दिया है
+          title: song.name || song.title,
+          artist: song.artists?.primary?.map(a => a.name).join(', ') || song.primaryArtists || 'Unknown',
+          duration: Number(song.duration) || 0,
+          thumbnail: song.image?.[song.image.length - 1]?.url || song.image?.[0]?.link || ''
+        }));
 
-        if (items.length > 0) {
-          setCache(cacheKey, items);
-          return res.json(items);
-        }
+        setCache(cacheKey, songs);
+        return res.json(songs);
       }
     } catch (err) {
       continue;
     }
   }
-  res.status(502).json({ error: 'All search providers unavailable' });
+
+  res.status(502).json({ error: 'All JioSaavn search providers unavailable' });
 });
 
-// इंटरनल हेल्पर: बेस्ट ऑडियो URL निकालने के लिए
-async function resolveAudioStream(videoId) {
-  const cacheKey = `stream_${videoId}`;
+// इंटरनल हेल्पर: 320kbps ऑडियो लिंक निकालने के लिए
+async function getSongStreamUrl(songId) {
+  const cacheKey = `stream_${songId}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  for (const provider of PROVIDERS) {
+  for (const baseUrl of SAAVN_APIS) {
     try {
-      if (provider.type === 'piped') {
-        const { data } = await axios.get(`${provider.url}/streams/${videoId}`, { timeout: 6000 });
-        const audioStreams = data.audioStreams || [];
-        const bestAudio = audioStreams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+      const { data } = await axios.get(`${baseUrl}/songs/${songId}`, {
+        timeout: 6000
+      });
 
-        if (bestAudio && bestAudio.url) {
-          const result = {
-            title: data.title,
-            artist: data.uploader,
-            url: bestAudio.url,
-            mimeType: bestAudio.mimeType || 'audio/mp4',
-            bitrate: bestAudio.bitrate
-          };
-          setCache(cacheKey, result);
-          return result;
-        }
-      } else if (provider.type === 'invidious') {
-        const { data } = await axios.get(`${provider.url}/api/v1/videos/${videoId}`, { timeout: 6000 });
-        const adaptiveFormats = (data.adaptiveFormats || []).filter(f => f.type && f.type.startsWith('audio/'));
-        const bestAudio = adaptiveFormats.sort((a, b) => parseInt(b.bitrate || 0) - parseInt(a.bitrate || 0))[0];
+      const songObj = Array.isArray(data?.data) ? data.data[0] : (data?.data || data);
+      const downloadUrls = songObj?.downloadUrl || [];
 
-        if (bestAudio && bestAudio.url) {
+      if (downloadUrls.length > 0) {
+        // सबसे हाई क्वालिटी (320kbps) चुनें
+        const bestQuality = downloadUrls.find(d => d.quality === '320kbps') || downloadUrls[downloadUrls.length - 1];
+        const streamLink = bestQuality?.url || bestQuality?.link;
+
+        if (streamLink) {
           const result = {
-            title: data.title,
-            artist: data.author,
-            url: bestAudio.url,
-            mimeType: bestAudio.type.split(';')[0],
-            bitrate: parseInt(bestAudio.bitrate || 0)
+            title: songObj.name || songObj.title,
+            artist: songObj.artists?.primary?.map(a => a.name).join(', ') || songObj.primaryArtists || 'Unknown',
+            quality: bestQuality.quality || '320kbps',
+            url: streamLink
           };
           setCache(cacheKey, result);
           return result;
@@ -145,52 +117,51 @@ async function resolveAudioStream(videoId) {
   return null;
 }
 
-// 2. मेटाडेटा और प्रॉक्सी लिंक देने वाला एंडपॉइंट
-app.get('/stream/:videoId', async (req, res) => {
-  const { videoId } = req.params;
-  const streamData = await resolveAudioStream(videoId);
+// 3. स्ट्रीम मेटाडेटा और लिंक
+app.get('/stream/:songId', async (req, res) => {
+  const { songId } = req.params;
+  const songData = await getSongStreamUrl(songId);
 
-  if (!streamData) {
-    return res.status(502).json({ error: 'Audio stream not found' });
+  if (!songData) {
+    return res.status(404).json({ error: 'Song stream not found' });
   }
 
-  // क्लाइंट को सीधे आपके सर्वर का /play URL दें ताकि IP ब्लॉक न हो
   const hostUrl = `${req.protocol}://${req.get('host')}`;
   res.json({
-    title: streamData.title,
-    artist: streamData.artist,
-    bitrate: streamData.bitrate,
-    format: streamData.mimeType,
-    directUrl: streamData.url,
-    proxyPlayUrl: `${hostUrl}/play/${videoId}`
+    title: songData.title,
+    artist: songData.artist,
+    bitrate: songData.quality,
+    format: 'audio/mp4',
+    directUrl: songData.url,
+    proxyPlayUrl: `${hostUrl}/play/${songId}`
   });
 });
 
-// 3. डायरेक्ट ऑडियो प्रॉक्सी (बफरिंग और 403 एरर रोकने के लिए)
-app.get('/play/:videoId', async (req, res) => {
-  const { videoId } = req.params;
-  const streamData = await resolveAudioStream(videoId);
+// 4. डायरेक्ट ऑडियो प्लेयर प्रॉक्सी (Seeking और बिना बफरिंग के साथ)
+app.get('/play/:songId', async (req, res) => {
+  const { songId } = req.params;
+  const songData = await getSongStreamUrl(songId);
 
-  if (!streamData) {
-    return res.status(502).send('Stream unavailable');
+  if (!songData) {
+    return res.status(404).send('Audio stream unavailable');
   }
 
   try {
     const headers = {};
     if (req.headers.range) {
-      headers.Range = req.headers.range; // गाना आगे-पीछे (Seek) करने के लिए ज़रूरी
+      headers.Range = req.headers.range;
     }
 
     const audioResponse = await axios({
       method: 'get',
-      url: streamData.url,
+      url: songData.url,
       responseType: 'stream',
       headers: headers,
       timeout: 15000
     });
 
     res.status(audioResponse.status);
-    res.setHeader('Content-Type', streamData.mimeType);
+    res.setHeader('Content-Type', 'audio/mp4');
     if (audioResponse.headers['content-length']) {
       res.setHeader('Content-Length', audioResponse.headers['content-length']);
     }
@@ -200,17 +171,17 @@ app.get('/play/:videoId', async (req, res) => {
     res.setHeader('Accept-Ranges', 'bytes');
 
     audioResponse.data.pipe(res);
-  } catch (error) {
-    // अगर कैश किया हुआ URL एक्सपायर हो गया हो, तो कैश साफ़ करें
-    cache.delete(`stream_${videoId}`);
-    res.status(500).send('Streaming error, please retry');
+  } catch (err) {
+    cache.delete(`stream_${songId}`);
+    if (!res.headersSent) {
+      res.status(500).send('Error streaming audio');
+    }
   }
 });
 
-// अनपेक्षित क्रैश रोकने के लिए
 process.on('uncaughtException', (err) => console.error('Uncaught Exception:', err.message));
 process.on('unhandledRejection', (err) => console.error('Unhandled Rejection:', err.message));
 
 app.listen(PORT, () => {
-  console.log(`ArchiveTune Bridge Pro running on port ${PORT}`);
+  console.log(`ArchiveTune JioSaavn Engine running on port ${PORT}`);
 });
