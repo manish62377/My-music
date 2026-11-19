@@ -8,14 +8,25 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 
-// मल्टी-प्रोवाइडर JioSaavn API बैकअप लिस्ट (ताकि एक डाउन हो तो दूसरा काम करे)
-const SAAVN_APIS = [
-  'https://saavn.dev/api',
-  'https://jiosaavn-api-privatecvc2.vercel.app',
-  'https://saavn-api-ts.vercel.app/api'
+// वेरीफाइड और एक्टिव JioSaavn API इंस्टेंस
+const SAAVN_PROVIDERS = [
+  {
+    name: 'saavn.dev',
+    searchUrl: 'https://saavn.dev/api/search/songs',
+    songUrl: (id) => `https://saavn.dev/api/songs/${id}`
+  },
+  {
+    name: 'privatecvc2',
+    searchUrl: 'https://jiosaavn-api-privatecvc2.vercel.app/search/songs',
+    songUrl: (id) => `https://jiosaavn-api-privatecvc2.vercel.app/songs?id=${id}`
+  },
+  {
+    name: 'saavn-ts',
+    searchUrl: 'https://saavn-api-ts.vercel.app/api/search/songs',
+    songUrl: (id) => `https://saavn-api-ts.vercel.app/api/songs/${id}`
+  }
 ];
 
-// तेज़ रिस्पॉन्स के लिए इन-मेमोरी कैश
 const cache = new Map();
 const CACHE_TTL = 1000 * 60 * 30; // 30 मिनट
 
@@ -33,11 +44,11 @@ function setCache(key, data) {
   cache.set(key, { data, expiry: Date.now() + CACHE_TTL });
 }
 
-// 1. सर्वर स्टेटस
+// 1. सर्वर हेल्थ चेक
 app.get('/', (req, res) => {
   res.json({
     status: 'Online',
-    service: 'ArchiveTune JioSaavn Engine',
+    service: 'ArchiveTune Verified JioSaavn Bridge v2.1',
     endpoints: ['/search?q=', '/stream/:songId', '/play/:songId']
   });
 });
@@ -45,63 +56,67 @@ app.get('/', (req, res) => {
 // 2. गाना सर्च करने का एंडपॉइंट
 app.get('/search', async (req, res) => {
   const query = req.query.q;
-  if (!query) return res.status(400).json({ error: 'Query parameter "q" missing' });
+  if (!query) return res.status(400).json({ error: 'Query parameter "q" is required' });
 
   const cacheKey = `search_${query.toLowerCase().trim()}`;
   const cached = getCache(cacheKey);
   if (cached) return res.json(cached);
 
-  for (const baseUrl of SAAVN_APIS) {
+  for (const provider of SAAVN_PROVIDERS) {
     try {
-      const { data } = await axios.get(`${baseUrl}/search/songs`, {
+      const { data } = await axios.get(provider.searchUrl, {
         params: { query: query, limit: 15 },
-        timeout: 6000
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        timeout: 7000
       });
 
       const rawResults = data?.data?.results || data?.results || [];
-      if (rawResults.length > 0) {
+      if (Array.isArray(rawResults) && rawResults.length > 0) {
         const songs = rawResults.map(song => ({
-          videoId: song.id, // ArchiveTune कम्पैटिबिलिटी के लिए ID को videoId नाम दिया है
-          title: song.name || song.title,
+          videoId: song.id,
+          title: (song.name || song.title || '').replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
           artist: song.artists?.primary?.map(a => a.name).join(', ') || song.primaryArtists || 'Unknown',
           duration: Number(song.duration) || 0,
-          thumbnail: song.image?.[song.image.length - 1]?.url || song.image?.[0]?.link || ''
-        }));
+          thumbnail: song.image?.[song.image.length - 1]?.url || song.image?.[song.image.length - 1]?.link || ''
+        })).filter(s => s.videoId);
 
-        setCache(cacheKey, songs);
-        return res.json(songs);
+        if (songs.length > 0) {
+          setCache(cacheKey, songs);
+          return res.json(songs);
+        }
       }
     } catch (err) {
+      console.error(`Search failed on ${provider.name}:`, err.message);
       continue;
     }
   }
 
-  res.status(502).json({ error: 'All JioSaavn search providers unavailable' });
+  res.status(502).json({ error: 'Search temporarily unavailable across all providers' });
 });
 
-// इंटरनल हेल्पर: 320kbps ऑडियो लिंक निकालने के लिए
-async function getSongStreamUrl(songId) {
+// इंटरनल हेल्पर: गाने का 320kbps स्ट्रीम लिंक निकालने के लिए
+async function resolveStreamData(songId) {
   const cacheKey = `stream_${songId}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  for (const baseUrl of SAAVN_APIS) {
+  for (const provider of SAAVN_PROVIDERS) {
     try {
-      const { data } = await axios.get(`${baseUrl}/songs/${songId}`, {
-        timeout: 6000
+      const { data } = await axios.get(provider.songUrl(songId), {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        timeout: 7000
       });
 
       const songObj = Array.isArray(data?.data) ? data.data[0] : (data?.data || data);
       const downloadUrls = songObj?.downloadUrl || [];
 
-      if (downloadUrls.length > 0) {
-        // सबसे हाई क्वालिटी (320kbps) चुनें
+      if (Array.isArray(downloadUrls) && downloadUrls.length > 0) {
         const bestQuality = downloadUrls.find(d => d.quality === '320kbps') || downloadUrls[downloadUrls.length - 1];
         const streamLink = bestQuality?.url || bestQuality?.link;
 
         if (streamLink) {
           const result = {
-            title: songObj.name || songObj.title,
+            title: songObj.name || songObj.title || 'Unknown',
             artist: songObj.artists?.primary?.map(a => a.name).join(', ') || songObj.primaryArtists || 'Unknown',
             quality: bestQuality.quality || '320kbps',
             url: streamLink
@@ -111,16 +126,17 @@ async function getSongStreamUrl(songId) {
         }
       }
     } catch (err) {
+      console.error(`Song lookup failed on ${provider.name}:`, err.message);
       continue;
     }
   }
   return null;
 }
 
-// 3. स्ट्रीम मेटाडेटा और लिंक
+// 3. स्ट्रीम मेटाडेटा और डायरेक्ट लिंक
 app.get('/stream/:songId', async (req, res) => {
   const { songId } = req.params;
-  const songData = await getSongStreamUrl(songId);
+  const songData = await resolveStreamData(songId);
 
   if (!songData) {
     return res.status(404).json({ error: 'Song stream not found' });
@@ -137,17 +153,17 @@ app.get('/stream/:songId', async (req, res) => {
   });
 });
 
-// 4. डायरेक्ट ऑडियो प्लेयर प्रॉक्सी (Seeking और बिना बफरिंग के साथ)
+// 4. डायरेक्ट ऑडियो प्लेयर प्रॉक्सी
 app.get('/play/:songId', async (req, res) => {
   const { songId } = req.params;
-  const songData = await getSongStreamUrl(songId);
+  const songData = await resolveStreamData(songId);
 
   if (!songData) {
     return res.status(404).send('Audio stream unavailable');
   }
 
   try {
-    const headers = {};
+    const headers = { 'User-Agent': 'Mozilla/5.0' };
     if (req.headers.range) {
       headers.Range = req.headers.range;
     }
@@ -183,5 +199,5 @@ process.on('uncaughtException', (err) => console.error('Uncaught Exception:', er
 process.on('unhandledRejection', (err) => console.error('Unhandled Rejection:', err.message));
 
 app.listen(PORT, () => {
-  console.log(`ArchiveTune JioSaavn Engine running on port ${PORT}`);
+  console.log(`ArchiveTune Verified JioSaavn Bridge v2.1 running on port ${PORT}`);
 });
