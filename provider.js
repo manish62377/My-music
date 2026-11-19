@@ -1,4 +1,4 @@
-const SERVER_URL = "https://आपका-सर्वर.onrender.com";
+const SERVER_URL = "https://my-music-2-ce3g.onrender.com";
 
 module.exports = {
   async searchTracks(query) {
