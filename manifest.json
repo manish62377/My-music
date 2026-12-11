@@ -1,7 +1,7 @@
 {
   "id": "custom.jiosaavn.bridge",
   "name": "JioSaavn Auto High-Res Bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "main": "provider.js",
-  "description": "Automatic highest available quality (300kbps+) streaming bridge"
+  "description": "Bitcode-style YouTube-first playback with background JioSaavn 320kbps high-res catching"
 }
