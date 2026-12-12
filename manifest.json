@@ -1,7 +1,17 @@
 {
-  "id": "custom.jiosaavn.bridge",
-  "name": "JioSaavn Auto High-Res Bridge",
-  "version": "1.2.0",
-  "main": "provider.js",
-  "description": "Bitcode-style YouTube-first playback with background JioSaavn 320kbps high-res catching"
+  "format": "archivetune.module",
+  "formatVersion": 1,
+  "apiVersion": 1,
+  "entry": "provider.js",
+  "sha256": "28aaa457061c86042bc432a6923d7cde5ec2fad1e9f98f42b1f458a3ad80762c",
+  "module": {
+    "id": "custom.jiosaavn.bridge",
+    "name": "JioSaavn Auto High-Res Bridge",
+    "version": "1.3.0",
+    "description": "JioSaavn 320kbps via your Render server: YouTube first, JioSaavn high-res as soon as it is cached",
+    "capabilities": [
+      "searchTracks",
+      "getTrackStreamUrl"
+    ]
+  }
 }
