@@ -1,3 +1,17 @@
+'use strict';
+/**
+ * ArchiveTune Smart Audio Bridge  (v4.0.0)
+ *
+ * How "YouTube first -> JioSaavn high-res" works with ArchiveTune:
+ *   - The server can NOT play YouTube itself. The app's own YouTube is the fallback, and it starts
+ *     whenever the module's searchTracks() returns an empty list.
+ *   - /search marks every song with  ready:true/false  (ready = a verified 300kbps+ JioSaavn link is in the cache).
+ *   - provider.js returns ONLY ready songs. Nothing ready  ->  [] -> the app plays YouTube immediately,
+ *     while this server keeps catching the JioSaavn link in the background -> next play = JioSaavn high-res.
+ *   - Optional ?wait=1200 : /search waits up to 1.2s for the top song to finish catching, so many songs
+ *     already play from JioSaavn on the very first try. wait=0 = strict YouTube first.
+ */
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -8,161 +22,350 @@ const http = require('http');
 const https = require('https');
 const forge = require('node-forge');
 
-const app = express();
+// ============================================================================
+// 0. Settings (all can be overridden from the Render dashboard -> Environment)
+// ============================================================================
+const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
 
-// Render के रिवर्स प्रॉक्सी के पीछे क्लाइंट IP पहचानने के लिए अनिवार्य
-app.set('trust proxy', 1);
+const PORT = num(process.env.PORT, 3000);
+const STREAM_CACHE_MB = num(process.env.STREAM_CACHE_MB, 200);
+const META_CACHE_MB = num(process.env.META_CACHE_MB, 10);
+const MAX_RSS_MB = num(process.env.MAX_RSS_MB, 420);              // safety net for Render free (512 MB RAM)
+const MIN_BITRATE_KBPS = num(process.env.MIN_BITRATE_KBPS, 300);  // below this a stream is never cached
+const STREAM_TTL_MS = num(process.env.STREAM_TTL_MIN, 360) * 60000;
+const META_TTL_MS = num(process.env.META_TTL_MIN, 720) * 60000;
+const PLAY_RESOLVE_MS = num(process.env.PLAY_RESOLVE_MS, 4000);  // /play waits this long for a link that is still being caught
+const MAX_WAIT_MS = 3000;
+const BG_CONCURRENCY = num(process.env.BG_CONCURRENCY, 4);        // background catches running at the same time
+const STREAM_CONTENT_TYPE = process.env.STREAM_CONTENT_TYPE || 'application/octet-stream';
+const APP_KEY = process.env.APP_KEY || '';                         // optional shared secret (?k=...)
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
 
-// मल्टी-डिवाइस स्ट्रीमिंग के लिए Persistent Keep-Alive कनेक्शन पूल
-const axiosInstance = axios.create({
-  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 120 }),
-  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 120 }),
-  timeout: 12000
-});
-
-const PORT = process.env.PORT || 3000;
 const SAAVN_BASE = 'https://www.jiosaavn.com/api.php';
-const HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-  'Accept': 'application/json, text/plain, */*',
-  'Accept-Language': 'en-US,en;q=0.9'
-};
+const SUMIT_BASE = 'https://saavn.sumit.co/api';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const HEADERS = { 'User-Agent': UA, 'Accept': 'application/json, text/plain, */*', 'Accept-Language': 'en-US,en;q=0.9' };
 
-// 1. सुरक्षा हेडर्स (Helmet - क्रॉस-ओरिजिन ऑडियो स्ट्रीमिंग की अनुमति के साथ)
-app.use(helmet({
-  crossOriginResourcePolicy: { policy: 'cross-origin' }
-}));
+const log = (tag, msg) => console.log(`[${tag}] ${msg}`);
+const delay = (ms, v) => new Promise(r => setTimeout(() => r(v), ms));
 
-// 2. सख्त CORS कॉन्फ़िगरेशन
-const allowedOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
-  : ['*'];
+// ============================================================================
+// 1. HTTP clients (keep-alive pools, one for JSON, one for audio)
+// ============================================================================
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 100 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 100 });
+const api = axios.create({ httpAgent, httpsAgent, timeout: 8000 });
+const media = axios.create({ httpAgent, httpsAgent, timeout: 20000, decompress: false });
 
+// ============================================================================
+// 2. Express, security, compression
+// ============================================================================
+const app = express();
+app.set('trust proxy', 1);   // Render sits behind a reverse proxy
+
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+
+// Strict CORS: browsers are blocked unless their origin is listed in ALLOWED_ORIGINS.
+// The ArchiveTune app is native and sends no Origin header, so it is never affected.
 app.use(cors({
   origin: (origin, callback) => {
-    // मोबाइल ऐप्स (ArchiveTune) की नेटिव रिक्वेस्ट्स में अक्सर Origin हेडर नहीं होता
-    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    console.warn(`[CORS BLOCKED] Unauthorized origin rejected: ${origin}`);
-    return callback(new Error('Not allowed by CORS'));
+    if (!origin) return callback(null, true);
+    if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+    log('CORS BLOCKED', origin);
+    return callback(null, false);
   },
-  exposedHeaders: [
-    'Content-Length',
-    'Content-Range',
-    'Accept-Ranges',
-    'X-Audio-Bitrate',
-    'X-Stream-Source',
-    'X-Fallback-Source'
-  ]
+  exposedHeaders: ['Content-Length', 'Content-Range', 'Accept-Ranges', 'X-Audio-Bitrate', 'X-Stream-Source']
 }));
 
-// 3. Gzip कंप्रेशन (JSON मेटाडेटा के लिए; बाइनरी ऑडियो स्ट्रीम को छोड़कर)
 app.use(compression({
-  filter: (req, res) => {
-    if (req.path.startsWith('/play/')) return false;
-    return compression.filter(req, res);
-  }
+  filter: (req, res) => (req.path.startsWith('/play/') ? false : compression.filter(req, res))   // never gzip audio
 }));
 
-app.use(express.json());
+function requireKey(req, res, next) {
+  if (!APP_KEY) return next();
+  const given = Buffer.from(String(req.query.k || ''));
+  const want = Buffer.from(APP_KEY);
+  if (given.length === want.length && crypto.timingSafeEqual(given, want)) return next();
+  log('AUTH', `rejected request without a valid key from ${req.ip}`);
+  return res.status(401).json({ error: 'unauthorized' });
+}
 
 // ============================================================================
-// 4. डुअल इन-मेमोरी कैश सिस्टम (200 MB Stream Links + 10 MB Metadata) + Auto-Reset
+// 3. Two in-memory caches with AUTO-RESET to 0 when full
 // ============================================================================
+const ENTRY_OVERHEAD = 200;   // bytes of Map/object bookkeeping that a plain byte count does not see
+
 class AutoResetCache {
-  constructor(name, maxBytes) {
+  constructor(name, maxBytes, ttlMs) {
     this.name = name;
     this.maxBytes = maxBytes;
+    this.ttlMs = ttlMs || 0;
     this.store = new Map();
-    this.currentBytes = 0;
+    this.bytes = 0;
+    this.resets = 0;
   }
-
-  _estimateSize(key, value) {
-    const serialized = typeof value === 'string' ? value : JSON.stringify(value);
-    return Buffer.byteLength(String(key), 'utf8') + Buffer.byteLength(serialized, 'utf8');
+  _size(key, value) {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    return ENTRY_OVERHEAD + Buffer.byteLength(String(key), 'utf8') + Buffer.byteLength(text || '', 'utf8');
   }
-
   get(key) {
-    return this.store.get(key) || null;
+    const e = this.store.get(key);
+    if (!e) return null;
+    if (this.ttlMs && Date.now() - e.at > this.ttlMs) { this.delete(key); return null; }
+    return e.value;
   }
-
-  has(key) {
-    return this.store.has(key);
-  }
-
+  has(key) { return this.get(key) !== null; }
   delete(key) {
-    if (!this.store.has(key)) return;
-    const oldSize = this._estimateSize(key, this.store.get(key));
+    const e = this.store.get(key);
+    if (!e) return;
     this.store.delete(key);
-    this.currentBytes = Math.max(0, this.currentBytes - oldSize);
+    this.bytes = Math.max(0, this.bytes - e.size);
   }
-
   set(key, value) {
-    const entrySize = this._estimateSize(key, value);
-
-    // तय सीमा (200 MB या 10 MB) तक पहुँचते ही ऑटो-रीसेट होकर वापस 0 से रिन्यू हो जाए
-    if (this.currentBytes + entrySize > this.maxBytes) {
-      const usedMB = (this.currentBytes / (1024 * 1024)).toFixed(2);
-      const limitMB = (this.maxBytes / (1024 * 1024)).toFixed(0);
-      console.log(`[CACHE AUTO-RESET] ${this.name} full (${usedMB} MB / ${limitMB} MB). Flushing to 0 MB...`);
-      this.store.clear();
-      this.currentBytes = 0;
-    }
-
-    if (this.store.has(key)) {
-      this.delete(key);
-    }
-
-    this.store.set(key, value);
-    this.currentBytes += entrySize;
+    const size = this._size(key, value);
+    if (size > this.maxBytes) return;
+    if (this.store.has(key)) this.delete(key);
+    if (this.bytes + size > this.maxBytes) this.flush('limit reached');
+    this.store.set(key, { value, at: Date.now(), size });
+    this.bytes += size;
   }
-
-  getStats() {
+  flush(reason) {
+    const mb = (this.bytes / 1048576).toFixed(2);
+    this.store.clear();
+    this.bytes = 0;
+    this.resets++;
+    log('CACHE AUTO-RESET', `${this.name} ${reason} (was ${mb} MB / ${(this.maxBytes / 1048576).toFixed(0)} MB) -> flushed back to 0 MB (reset #${this.resets})`);
+  }
+  stats() {
     return {
       entries: this.store.size,
-      usedMB: `${(this.currentBytes / (1024 * 1024)).toFixed(2)} MB`,
-      limitMB: `${(this.maxBytes / (1024 * 1024)).toFixed(0)} MB`
+      usedMB: (this.bytes / 1048576).toFixed(2),
+      limitMB: (this.maxBytes / 1048576).toFixed(0),
+      resets: this.resets
     };
   }
 }
 
-const STREAM_CACHE_LIMIT = 200 * 1024 * 1024; // 200 MB
-const META_CACHE_LIMIT = 10 * 1024 * 1024;    // 10 MB
+const streamLinkCache = new AutoResetCache('StreamLinkCache', STREAM_CACHE_MB * 1048576, STREAM_TTL_MS);
+const metadataCache = new AutoResetCache('MetadataCache', META_CACHE_MB * 1048576, META_TTL_MS);
+const pending = new Map();   // songId -> promise of a catch that is running right now
 
-const streamLinkCache = new AutoResetCache('StreamLinkCache', STREAM_CACHE_LIMIT);
-const metadataCache = new AutoResetCache('MetadataCache', META_CACHE_LIMIT);
-const pendingFetches = new Map();
+// Real RAM guard: if the process gets close to the Render limit, flush BOTH caches before it can crash
+const memTimer = setInterval(() => {
+  const rssMB = process.memoryUsage().rss / 1048576;
+  if (rssMB > MAX_RSS_MB) {
+    log('MEMORY GUARD', `RSS ${rssMB.toFixed(0)} MB > ${MAX_RSS_MB} MB`);
+    streamLinkCache.flush('memory guard');
+    metadataCache.flush('memory guard');
+    if (global.gc) global.gc();
+  }
+}, 30000);
+memTimer.unref();
+
+const statsTimer = setInterval(() => {
+  log('STATS', `stream ${JSON.stringify(streamLinkCache.stats())} | meta ${JSON.stringify(metadataCache.stats())} | pending ${pending.size} | rss ${(process.memoryUsage().rss / 1048576).toFixed(0)} MB`);
+}, 10 * 60000);
+statsTimer.unref();
 
 // ============================================================================
-// 5. संतुलित रेट लिमिटिंग (Cache Hit और स्ट्रीमिंग को ब्लॉक किए बिना)
+// 4. Rate limiting (never blocks cache hits)
 // ============================================================================
-const searchRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 मिनट
-  max: 100, // प्रति मिनट 100 नई सर्च रिक्वेस्ट्स
+const searchKeyOf = q => 'search:' + norm(q);
+
+const searchLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req) => {
-    const cacheKey = `search:${(req.query.q || '').trim().toLowerCase()}`;
-    return metadataCache.has(cacheKey); // Cache Hit पर कोई रेट लिमिट नहीं
-  },
+  skip: req => metadataCache.has(searchKeyOf(String(req.query.q || '').trim())),   // cache hit = free
   handler: (req, res) => {
-    console.warn(`[RATE LIMIT] Search rate limit hit by IP: ${req.ip}`);
-    res.status(429).json({ error: 'Too many search requests. Please retry shortly.' });
+    log('RATE LIMIT', `search limit hit by ${req.ip}`);
+    res.status(429).json({ error: 'too_many_requests' });
+  }
+});
+const playLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: req => streamLinkCache.has(String(req.params.songId || '')),               // cache hit = free
+  handler: (req, res) => {
+    log('RATE LIMIT', `play limit hit by ${req.ip}`);
+    res.status(429).json({ error: 'too_many_requests' });
   }
 });
 
+// Background catches run through a small gate so 2+ phones can never flood JioSaavn
+let activeBg = 0;
+const bgQueue = [];
+function gate(fn) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      activeBg++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        activeBg--;
+        const next = bgQueue.shift();
+        if (next) next();
+      });
+    };
+    if (activeBg < BG_CONCURRENCY) run(); else bgQueue.push(run);
+  });
+}
+
 // ============================================================================
-// 6. हाई-रेज़ोल्यूशन डिक्रिप्शन और स्मार्ट स्ट्रीम वैलिडेशन
+// 5. Text helpers and song ranking (no covers, original artist only)
 // ============================================================================
-function decodeHtmlEntities(str) {
-  if (!str) return '';
-  return str
-    .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&')
-    .replace(/&#039;/g, "'")
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>');
+const VARIANT = /\b(remix|reprise|version|mix|acoustic|unplugged|instrumental|mashup|jukebox)\b/i;
+const BAD = /\b(cover|karaoke|slowed|reverb|lofi|lo-fi|ringtone|8d|sped up|nightcore|tribute|fan made|fanmade)\b/i;
+const STOP = new Set(['official', 'audio', 'video', 'lyrics', 'lyrical', 'song', 'full', 'hd', 'from', 'the', 'a', 'of', 'and', 'feat', 'ft']);
+const MIN_SCORE = 40;
+
+function decodeHtml(s) {
+  return String(s || '')
+    .replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}
+function norm(s) { return decodeHtml(s).toLowerCase().replace(/[^a-z0-9\u0900-\u097f ]/g, ' ').replace(/\s+/g, ' ').trim(); }
+function tokens(s) { return norm(s).split(' ').filter(w => w.length > 1 && !STOP.has(w)); }
+function isVariant(s) { return VARIANT.test(decodeHtml(s)); }
+function variantWord(s) { const m = VARIANT.exec(decodeHtml(s)); return m ? m[0] : ''; }
+
+// "Do Numbari (From “Mirzapur...)" -> "Do Numbari"
+function cleanQuery(raw) {
+  return decodeHtml(raw)
+    .replace(/[\u201c\u201d\u201e\u201f\u2033]/g, '"').replace(/[\u2018\u2019]/g, "'").replace(/\u2026/g, ' ')
+    .replace(/\s*[\(\[][^\)\]]*[\)\]]/g, ' ')
+    .replace(/\s*[\(\[][^\)\]]*$/, ' ')
+    .replace(/\s+-\s+(from|feat|ft|official|original|remaster).*$/i, ' ')
+    .replace(/\b(feat\.?|ft\.?|featuring)\b.*$/i, ' ')
+    .replace(/[^a-zA-Z0-9\u0900-\u097f ]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function artistTokens(s) { return tokens(s).filter(w => w.length > 2); }
+function tokApprox(a, b) { return a === b || (a.length >= 5 && b.length >= 5 && (a.indexOf(b) === 0 || b.indexOf(a) === 0)); }
+function nameMatches(want, have) {
+  const w = artistTokens(want);
+  if (!w.length) return false;
+  const h = [];
+  have.forEach(n => artistTokens(n).forEach(t => h.push(t)));
+  const hit = w.filter(t => h.some(x => tokApprox(t, x))).length;
+  return hit >= (w.length <= 2 ? w.length : Math.ceil(w.length * 2 / 3));
+}
+function artistMatches(song, wanted) {
+  const list = [].concat(wanted || []).filter(Boolean);
+  if (!list.length) return true;
+  return list.some(a => nameMatches(a, song.artists));
+}
+
+function scoreSong(song, text) {
+  const want = tokens(text);
+  if (!want.length) return -1;
+  const hay = ' ' + norm(song.title + ' ' + song.artists.join(' ') + ' ' + song.album) + ' ';
+  const coverage = want.filter(w => hay.includes(' ' + w + ' ')).length / want.length;
+  if (coverage < 0.6) return -1;
+  let s = 50 * coverage;
+  const bad = BAD.exec(song.title + ' ' + song.album);
+  if (bad && !norm(text).includes(norm(bad[0]))) s -= 80;            // covers, karaoke, slowed, reverb, lofi, ringtone, 8D
+  if (isVariant(song.title) && !isVariant(text)) s -= 12;            // remix allowed, but after the original
+  if (song.label) s += 8;                                            // bonus only, never a filter
+  s += Math.min(10, 1.2 * Math.log10(song.playCount || 1));
+  return s;
+}
+
+// keep what the user asked for, lock the ORIGINAL artist (earliest release among the first clean matches)
+function selectSongs(songs, rawQuery) {
+  const text = (cleanQuery(rawQuery) + ' ' + variantWord(rawQuery)).trim();
+  const scored = songs.map(s => ({ s, sc: scoreSong(s, text) })).filter(x => x.sc >= MIN_SCORE);
+  if (!scored.length) return [];
+  const firstClean = scored.filter(x => !isVariant(x.s.title)).slice(0, 3);
+  let kept = scored;
+  if (firstClean.length) {
+    const yr = x => x.s.year || 9999;
+    const top = firstClean.reduce((a, b) => (yr(b) < yr(a) ? b : a));
+    const lock = top.s.artists.slice(0, 1);
+    kept = scored.filter(x => artistMatches(x.s, lock));
+  }
+  return kept.sort((a, b) => b.sc - a.sc).map(x => x.s).slice(0, 10);
+}
+
+// ============================================================================
+// 6. JioSaavn: search, decrypt, verify 300kbps+ link
+// ============================================================================
+function mapSaavnSong(s) {
+  const mi = s.more_info || {};
+  const map = mi.artistMap || {};
+  let artists = [].concat(map.primary_artists || [], map.featured_artists || []).map(a => decodeHtml(a && a.name)).filter(Boolean);
+  if (!artists.length) artists = decodeHtml(s.subtitle || '').split(',').map(x => x.trim()).filter(Boolean);
+  return {
+    id: String(s.id),
+    title: decodeHtml(s.title),
+    artists: artists.length ? artists : ['Unknown'],
+    album: decodeHtml(mi.album || ''),
+    duration: Number(mi.duration) || 0,
+    thumbnail: String(s.image || '').replace('150x150', '500x500'),
+    year: parseInt(s.year, 10) || 0,
+    label: mi.label || '',
+    playCount: Number(s.play_count) || 0,
+    enc: mi.encrypted_media_url || s.encrypted_media_url || '',
+    directUrl: ''
+  };
+}
+function bestDownload(list) {
+  const arr = (Array.isArray(list) ? list : [])
+    .map(d => ({ k: parseInt(d.quality, 10), url: d.url || d.link }))
+    .filter(x => x.url && !isNaN(x.k) && x.k >= MIN_BITRATE_KBPS)
+    .sort((a, b) => b.k - a.k);
+  return arr[0] || null;
+}
+function mapSumitSong(s) {
+  const a = s.artists || {};
+  const artists = [].concat(a.primary || [], a.featured || []).map(x => decodeHtml(x && x.name)).filter(Boolean);
+  const img = Array.isArray(s.image) ? s.image[s.image.length - 1] : null;
+  const best = bestDownload(s.downloadUrl);
+  return {
+    id: String(s.id),
+    title: decodeHtml(s.name),
+    artists: artists.length ? artists : ['Unknown'],
+    album: decodeHtml(s.album && s.album.name),
+    duration: Number(s.duration) || 0,
+    thumbnail: img ? (img.url || img.link || '') : '',
+    year: parseInt(s.year, 10) || 0,
+    label: s.label || s.copyright || '',
+    playCount: Number(s.playCount) || 0,
+    enc: '',
+    directUrl: best ? best.url : '',
+    directKbps: best ? best.k : 0
+  };
+}
+
+async function searchSaavn(q) {
+  try {
+    const { data } = await api.get(SAAVN_BASE, {
+      params: { __call: 'search.getResults', _format: 'json', _marker: '0', api_version: '4', ctx: 'web6dot0', q, p: 1, n: 20 },
+      headers: HEADERS
+    });
+    return (data && Array.isArray(data.results) ? data.results : []).filter(s => s && s.id).map(mapSaavnSong);
+  } catch (err) {
+    log('SEARCH WARN', `jiosaavn api.php failed for "${q}": ${err.message}`);
+    return [];
+  }
+}
+async function searchSumit(q) {
+  try {
+    const { data } = await api.get(SUMIT_BASE + '/search/songs', { params: { query: q, limit: 20 } });
+    const r = data && data.data && Array.isArray(data.data.results) ? data.data.results : [];
+    return r.filter(s => s && s.id).map(mapSumitSong);
+  } catch (err) {
+    log('SEARCH WARN', `mirror api failed for "${q}": ${err.message}`);
+    return [];
+  }
+}
+async function fetchSongs(rawQuery) {
+  const clean = cleanQuery(rawQuery) || String(rawQuery).trim();
+  let songs = await searchSaavn(clean);
+  if (!songs.length && clean !== rawQuery) songs = await searchSaavn(rawQuery);
+  if (!songs.length) songs = await searchSumit(clean);
+  return songs;
 }
 
 function decryptSaavnUrl(encryptedUrl) {
@@ -179,273 +382,265 @@ function decryptSaavnUrl(encryptedUrl) {
   }
 }
 
-async function resolveBestWorkingStream(songId) {
+function buildCandidates(baseUrl) {
+  const out = [];
+  [320, 160, 96].forEach(kbps => {
+    if (kbps < MIN_BITRATE_KBPS) return;
+    const url = baseUrl.replace(/_(\d+)\.(mp4|m4a|mp3)(\?.*)?$/i, (m, k, ext, qs) => `_${kbps}.${ext}${qs || ''}`);
+    if (url !== baseUrl || new RegExp(`_${kbps}\\.`).test(baseUrl)) out.push({ url, bitrate: kbps * 1000 });
+  });
+  return out.filter((c, i, arr) => i === arr.findIndex(t => t.url === c.url));
+}
+
+// does this link really answer? HEAD first, then a 2-byte ranged GET (some CDNs refuse HEAD)
+async function probe(url) {
   try {
-    const { data } = await axiosInstance.get(SAAVN_BASE, {
-      params: {
-        __call: 'song.getDetails',
-        _format: 'json',
-        _marker: '0',
-        api_version: '4',
-        ctx: 'web6dot0',
-        pids: songId
-      },
-      headers: HEADERS
-    });
+    const r = await media.head(url, { timeout: 4000, headers: { 'User-Agent': UA }, validateStatus: () => true });
+    if (r.status >= 200 && r.status < 300) return true;
+  } catch (_) { /* try the ranged GET */ }
+  try {
+    const r = await media.get(url, { timeout: 4000, responseType: 'stream', headers: { 'User-Agent': UA, Range: 'bytes=0-1' }, validateStatus: () => true });
+    const ok = r.status === 200 || r.status === 206;
+    if (r.data && r.data.destroy) r.data.destroy();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
 
-    const songObj = data?.songs?.[0] || data?.[songId];
-    const encryptedUrl = songObj?.more_info?.encrypted_media_url || songObj?.encrypted_media_url;
-    const baseUrl = decryptSaavnUrl(encryptedUrl);
+async function sumitById(songId) {
+  try {
+    const { data } = await api.get(SUMIT_BASE + '/songs/' + encodeURIComponent(songId));
+    const song = data && data.data && data.data[0];
+    const best = song && bestDownload(song.downloadUrl);
+    return best ? { url: best.url, bitrate: best.k * 1000 } : null;
+  } catch (_) {
+    return null;
+  }
+}
 
-    if (!baseUrl) return null;
-
-    // 320kbps को सर्वोच्च प्राथमिकता, फिर 160kbps, और अंत में बेस लिंक
-    const candidates = [
-      { url: baseUrl.replace(/_(96|160)\.mp4$/, '_320.mp4'), bitrate: 320000 },
-      { url: baseUrl.replace(/_(96|320)\.mp4$/, '_160.mp4'), bitrate: 160000 },
-      { url: baseUrl, bitrate: 96000 }
-    ];
-
-    const uniqueCandidates = candidates.filter(
-      (item, idx, arr) => idx === arr.findIndex(t => t.url === item.url)
-    );
-
-    for (const candidate of uniqueCandidates) {
-      try {
-        const headRes = await axiosInstance.head(candidate.url, {
-          headers: { 'User-Agent': HEADERS['User-Agent'] },
-          timeout: 5000
-        });
-        if (headRes.status >= 200 && headRes.status < 300) {
-          return {
-            url: candidate.url,
-            bitrate: candidate.bitrate,
-            cachedAt: Date.now()
-          };
-        }
-      } catch (_) {
-        // अगले बिटरेट विकल्प की जाँच करें
+async function resolveBestWorkingStream(song) {
+  const id = song.id;
+  try {
+    // a) link that came with the mirror's search result
+    if (song.directUrl && (await probe(song.directUrl))) {
+      return { url: song.directUrl, bitrate: (song.directKbps || MIN_BITRATE_KBPS) * 1000, cachedAt: Date.now() };
+    }
+    // b) official encrypted link -> decrypt -> 320 / 160 / 96 (only >= MIN_BITRATE_KBPS)
+    let encrypted = song.enc;
+    if (!encrypted) {
+      const { data } = await api.get(SAAVN_BASE, {
+        params: { __call: 'song.getDetails', _format: 'json', _marker: '0', api_version: '4', ctx: 'web6dot0', pids: id },
+        headers: HEADERS
+      });
+      const obj = data && ((data.songs && data.songs[0]) || data[id]);
+      encrypted = obj && ((obj.more_info && obj.more_info.encrypted_media_url) || obj.encrypted_media_url);
+    }
+    const base = decryptSaavnUrl(encrypted);
+    if (base) {
+      const cands = buildCandidates(base);
+      if (!cands.length) log('RESOLVE WARN', `${id}: unexpected link shape, no candidate >= ${MIN_BITRATE_KBPS}kbps`);
+      for (const c of cands) {
+        if (await probe(c.url)) return { url: c.url, bitrate: c.bitrate, cachedAt: Date.now() };
       }
     }
+    // c) mirror API by id
+    const m = await sumitById(id);
+    if (m && (await probe(m.url))) return { url: m.url, bitrate: m.bitrate, cachedAt: Date.now() };
     return null;
   } catch (err) {
-    console.error(`[RESOLVE ERROR] songId=${songId}: ${err.message}`);
+    log('RESOLVE ERROR', `songId=${id}: ${err.message}`);
     return null;
   }
 }
 
-function triggerBackgroundCatch(songId) {
-  if (!songId || streamLinkCache.has(songId) || pendingFetches.has(songId)) {
-    return;
-  }
+// one catch per song at a time; priority=true skips the background queue (used when a person is waiting)
+function ensureResolved(song, priority) {
+  const id = song.id;
+  const hit = streamLinkCache.get(id);
+  if (hit) return Promise.resolve(hit);
+  if (pending.has(id)) return pending.get(id);
 
-  console.log(`[BG CATCH START] Resolving JioSaavn high-res stream in background: ${songId}`);
-  const task = resolveBestWorkingStream(songId)
+  log('BG CATCH START', `${id} "${song.title || '?'}"${priority ? ' (priority)' : ''}`);
+  const runner = () => resolveBestWorkingStream(song);
+  const p = (priority ? runner() : gate(runner))
     .then(result => {
       if (result && result.url) {
-        streamLinkCache.set(songId, result);
-        console.log(
-          `[BG CATCH SUCCESS] Cached ${songId} (${result.bitrate / 1000}kbps) | StreamCache: ${streamLinkCache.getStats().usedMB}`
-        );
-      } else {
-        console.warn(`[BG CATCH MISS] No valid stream found on JioSaavn for: ${songId}`);
+        streamLinkCache.set(id, result);
+        log('BG CATCH SUCCESS', `${id} cached ${result.bitrate / 1000}kbps | StreamCache ${streamLinkCache.stats().usedMB} MB`);
+        return result;
       }
+      log('BG CATCH MISS', `${id}: no verified >=${MIN_BITRATE_KBPS}kbps stream on JioSaavn`);
+      return null;
     })
-    .catch(err => {
-      console.error(`[BG CATCH ERROR] ${songId}: ${err.message}`);
-    })
-    .finally(() => {
-      pendingFetches.delete(songId);
-    });
-
-  pendingFetches.set(songId, task);
+    .catch(err => { log('BG CATCH ERROR', `${id}: ${err.message}`); return null; })
+    .finally(() => pending.delete(id));
+  pending.set(id, p);
+  return p;
 }
 
 // ============================================================================
-// 7. API रूट्स (Health, Search, Bitcode Readiness & Play Proxy)
+// 7. Routes
 // ============================================================================
+app.get('/healthz', (req, res) => res.json({ ok: true }));   // light ping for Render / UptimeRobot (no key needed)
+
 app.get('/', (req, res) => {
   res.json({
     status: 'Online',
-    engine: 'ArchiveTune Bitcode-Style Smart Bridge',
-    caches: {
-      streamLinks: streamLinkCache.getStats(),
-      metadata: metadataCache.getStats()
-    }
+    engine: 'ArchiveTune Smart Audio Bridge v4',
+    caches: APP_KEY ? undefined : { streamLinks: streamLinkCache.stats(), metadata: metadataCache.stats() }
   });
 });
 
-app.get('/search', searchRateLimiter, async (req, res) => {
-  const rawQuery = req.query.q;
-  if (!rawQuery || !rawQuery.trim()) {
-    return res.status(400).json({ error: 'Query parameter "q" is required' });
-  }
-
-  const normalizedQuery = rawQuery.trim().toLowerCase();
-  const cacheKey = `search:${normalizedQuery}`;
-
-  const cachedResults = metadataCache.get(cacheKey);
-  if (cachedResults) {
-    console.log(`[META CACHE HIT] "${rawQuery}" (${cachedResults.length} tracks)`);
-    // टॉप 3 गानों के स्ट्रीम लिंक्स बैकग्राउंड में प्री-कैच करें
-    cachedResults.slice(0, 3).forEach(song => triggerBackgroundCatch(song.videoId));
-    return res.json(cachedResults);
-  }
-
-  console.log(`[META CACHE MISS] Searching JioSaavn for: "${rawQuery}"`);
+app.get('/search', requireKey, searchLimiter, async (req, res) => {
+  const raw = String(req.query.q || '').trim().slice(0, 200);
+  if (!raw) return res.status(400).json({ error: 'Query parameter "q" is required' });
+  const waitMs = Math.min(MAX_WAIT_MS, Math.max(0, parseInt(req.query.wait, 10) || 0));
+  const key = searchKeyOf(raw);
 
   try {
-    const { data } = await axiosInstance.get(SAAVN_BASE, {
-      params: {
-        __call: 'search.getResults',
-        _format: 'json',
-        _marker: '0',
-        api_version: '4',
-        ctx: 'web6dot0',
-        q: rawQuery.trim(),
-        p: 1,
-        n: 20
-      },
-      headers: HEADERS
-    });
-
-    const results = data?.results || [];
-
-    // सख्त '320kbps === true' फ़िल्टर हटाया गया ताकि कोई भी गाना मिस न हो
-    const songs = results
-      .filter(song => song.id && (song.more_info?.encrypted_media_url || song.encrypted_media_url))
-      .map(song => {
-        const has320Flag = song.more_info?.['320kbps'] === 'true';
-        return {
-          videoId: song.id,
-          title: decodeHtmlEntities(song.title),
-          artist:
-            song.more_info?.artistMap?.primary_artists?.map(a => decodeHtmlEntities(a.name)).join(', ') ||
-            decodeHtmlEntities(song.subtitle) ||
-            'Unknown',
-          album: decodeHtmlEntities(song.more_info?.album || ''),
-          duration: Number(song.more_info?.duration) || 0,
-          thumbnail: (song.image || '').replace('150x150', '500x500'),
-          bitrate: has320Flag ? 320000 : 160000
-        };
-      });
-
-    if (songs.length > 0) {
-      metadataCache.set(cacheKey, songs);
-      // टॉप 3 गानों को तुरंत बैकग्राउंड में कैच करना शुरू करें
-      songs.slice(0, 3).forEach(song => triggerBackgroundCatch(song.videoId));
+    let songs = metadataCache.get(key);
+    if (songs) {
+      log('META CACHE HIT', `"${raw}" (${songs.length} tracks)`);
+    } else {
+      log('META CACHE MISS', `searching JioSaavn for "${raw}"`);
+      songs = selectSongs(await fetchSongs(raw), raw);
+      if (songs.length) metadataCache.set(key, songs);
     }
 
-    return res.json(songs);
+    // start catching the top 3 right now; the first one gets priority when we are asked to wait
+    songs.slice(0, 3).forEach((s, i) => {
+      if (!streamLinkCache.has(s.id)) ensureResolved(s, i === 0 && waitMs > 0);
+    });
+    if (waitMs > 0 && songs.length && !streamLinkCache.has(songs[0].id)) {
+      await Promise.race([pending.get(songs[0].id) || Promise.resolve(), delay(waitMs)]);
+    }
+
+    const out = songs.slice(0, 10).map(s => {
+      const c = streamLinkCache.get(s.id);
+      return {
+        videoId: s.id,
+        title: s.title,
+        artist: s.artists.join(', '),
+        artists: s.artists,
+        album: s.album,
+        duration: s.duration,
+        thumbnail: s.thumbnail,
+        year: s.year,
+        ready: Boolean(c),
+        bitrate: c ? c.bitrate : 0
+      };
+    });
+    const ready = out.filter(o => o.ready).length;
+    log('SEARCH', `"${raw}" -> ${out.length} tracks, ${ready} ready (JioSaavn) ${ready ? '' : '=> app will start on YouTube'}`);
+    return res.json(out);
   } catch (err) {
-    console.error(`[SEARCH ERROR] "${rawQuery}": ${err.message}`);
-    return res.status(500).json({ error: 'Search failed', details: err.message });
+    log('SEARCH ERROR', `"${raw}": ${err.message}`);
+    return res.json([]);   // a clean empty list: the app simply falls back to YouTube
   }
 });
 
-// provider.js के लिए त्वरित कैश-चेक एंडपॉइंट (YouTube-First बनाम JioSaavn निर्णय)
-app.get('/stream-ready/:songId', (req, res) => {
-  const { songId } = req.params;
-  const cached = streamLinkCache.get(songId);
+// quick check: is this song ready? (also starts catching it)
+app.get('/stream-ready/:songId', requireKey, (req, res) => {
+  const id = String(req.params.songId || '').replace(/[^A-Za-z0-9_\-]/g, '');
+  const c = streamLinkCache.get(id);
+  if (c) {
+    log('READY CHECK HIT', `${id} -> JioSaavn ${c.bitrate / 1000}kbps`);
+    return res.json({ ready: true, source: 'jiosaavn', bitrate: c.bitrate });
+  }
+  log('READY CHECK MISS', `${id} -> YouTube first + background catch`);
+  if (id) ensureResolved({ id }, false);
+  return res.json({ ready: false, source: 'youtube', catching: true });
+});
 
-  if (cached && cached.url) {
-    console.log(`[READY CHECK: HIT] ${songId} -> JioSaavn (${cached.bitrate / 1000}kbps)`);
-    return res.json({
-      ready: true,
-      source: 'jiosaavn',
-      bitrate: cached.bitrate
+async function serveStream(req, res, id, entry, canRetry) {
+  const headers = { 'User-Agent': UA };
+  if (req.headers.range) headers.Range = req.headers.range;
+
+  let upstream;
+  try {
+    upstream = await media.get(entry.url, {
+      responseType: 'stream',
+      headers,
+      timeout: 15000,
+      validateStatus: s => (s >= 200 && s < 300) || s === 416
     });
-  }
-
-  console.log(`[READY CHECK: MISS] ${songId} -> YouTube First + Background JioSaavn Catch`);
-  triggerBackgroundCatch(songId);
-
-  return res.json({
-    ready: false,
-    source: 'youtube',
-    catching: true
-  });
-});
-
-app.get('/play/:songId', async (req, res) => {
-  const { songId } = req.params;
-  const cachedStream = streamLinkCache.get(songId);
-
-  // CASE A: Cache Hit -> सीधे JioSaavn हाई-रेज़ोल्यूशन ऑडियो स्ट्रीम करें
-  if (cachedStream && cachedStream.url) {
-    console.log(`[STREAM HIT] Serving JioSaavn (${cachedStream.bitrate / 1000}kbps) for: ${songId}`);
-    try {
-      const streamHeaders = { 'User-Agent': HEADERS['User-Agent'] };
-      if (req.headers.range) streamHeaders.Range = req.headers.range;
-
-      const audioResponse = await axiosInstance({
-        method: 'get',
-        url: cachedStream.url,
-        responseType: 'stream',
-        headers: streamHeaders,
-        timeout: 15000
-      });
-
-      res.status(audioResponse.status);
-      res.setHeader('Content-Type', 'audio/mp4');
-      res.setHeader('X-Audio-Bitrate', String(cachedStream.bitrate));
-      res.setHeader('X-Stream-Source', 'jiosaavn-cache');
-      res.setHeader('Accept-Ranges', 'bytes');
-
-      if (audioResponse.headers['content-length']) {
-        res.setHeader('Content-Length', audioResponse.headers['content-length']);
-      }
-      if (audioResponse.headers['content-range']) {
-        res.setHeader('Content-Range', audioResponse.headers['content-range']);
-      }
-
-      audioResponse.data.on('error', pipeErr => {
-        console.error(`[PIPE ERROR] ${songId}: ${pipeErr.message}`);
-        if (!res.headersSent) res.end();
-      });
-
-      return audioResponse.data.pipe(res);
-    } catch (err) {
-      // एक्सपायर हो चुके लिंक को हटाकर बैकग्राउंड में नया लिंक कैच करें
-      console.warn(`[STALE LINK] Refreshing expired link for ${songId}: ${err.message}`);
-      streamLinkCache.delete(songId);
-      triggerBackgroundCatch(songId);
-
-      if (!res.headersSent) {
-        res.setHeader('X-Fallback-Source', 'youtube');
-        return res.status(503).json({
-          fallback: 'youtube',
-          message: 'Cached JioSaavn link expired; refreshing in background.'
-        });
-      }
-      return;
+  } catch (err) {
+    log('STALE LINK', `${id}: ${err.message} -> refreshing`);
+    streamLinkCache.delete(id);
+    if (canRetry) {
+      const fresh = await Promise.race([ensureResolved({ id }, true), delay(PLAY_RESOLVE_MS, null)]);
+      if (fresh) return serveStream(req, res, id, fresh, false);
     }
+    return res.status(503).json({ error: 'stream_unavailable', fallback: 'youtube', message: 'Link expired and could not be refreshed in time.' });
   }
 
-  // CASE B: Cache Miss -> YouTube पर चलने का संकेत दें और बैकग्राउंड में JioSaavn कैच करें
-  console.log(`[STREAM MISS] Signaling YouTube-First & starting background catch for: ${songId}`);
-  triggerBackgroundCatch(songId);
+  res.status(upstream.status);
+  res.setHeader('Content-Type', STREAM_CONTENT_TYPE);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('X-Audio-Bitrate', String(entry.bitrate));
+  res.setHeader('X-Stream-Source', 'jiosaavn-cache');
+  if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
+  if (upstream.headers['content-range']) res.setHeader('Content-Range', upstream.headers['content-range']);
 
-  res.setHeader('X-Fallback-Source', 'youtube');
-  return res.status(503).json({
-    fallback: 'youtube',
-    source: 'youtube',
-    catchingInBackground: true,
-    message: 'Play via YouTube first; JioSaavn stream is being cached.'
+  if (req.method === 'HEAD') {                       // headers only, do not pull audio
+    upstream.data.destroy();
+    return res.end();
+  }
+  // phone skipped / closed the connection -> release the upstream connection right away (frees the pool for other phones)
+  res.on('close', () => { if (!upstream.data.destroyed) upstream.data.destroy(); });
+  upstream.data.on('error', err => {
+    log('PIPE ERROR', `${id}: ${err.message}`);
+    if (!res.writableEnded) res.end();
   });
-});
+  return upstream.data.pipe(res);
+}
 
-// ग्लोबल एरर गार्ड
-app.use((err, req, res, next) => {
-  console.error(`[UNHANDLED ERROR] ${err.message}`);
-  if (!res.headersSent) {
-    res.status(500).json({ error: 'Internal server error', message: err.message });
+app.get('/play/:songId', requireKey, playLimiter, async (req, res) => {
+  const id = String(req.params.songId || '').replace(/[^A-Za-z0-9_\-]/g, '');
+  if (!id) return res.status(400).json({ error: 'bad_id' });
+  try {
+    let entry = streamLinkCache.get(id);
+    if (entry) {
+      log('STREAM HIT', `JioSaavn ${entry.bitrate / 1000}kbps for ${id}`);
+    } else {
+      log('STREAM MISS', `${id}: catching now (waiting up to ${PLAY_RESOLVE_MS} ms)`);
+      entry = await Promise.race([ensureResolved({ id }, true), delay(PLAY_RESOLVE_MS, null)]);
+    }
+    if (!entry) {
+      return res.status(503).json({ error: 'stream_unavailable', fallback: 'youtube', catchingInBackground: pending.has(id) });
+    }
+    return await serveStream(req, res, id, entry, true);
+  } catch (err) {
+    log('PLAY ERROR', `${id}: ${err.message}`);
+    if (!res.headersSent) return res.status(500).json({ error: 'internal_error', fallback: 'youtube' });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`=========================================================`);
-  console.log(`ArchiveTune Smart Audio Bridge listening on port ${PORT}`);
-  console.log(`Caches Initialized -> Stream: 200 MB | Metadata: 10 MB`);
-  console.log(`=========================================================`);
+// ============================================================================
+// 8. Safety nets: the server must never crash
+// ============================================================================
+app.use((req, res) => res.status(404).json({ error: 'not_found' }));
+app.use((err, req, res, next) => {   // eslint-disable-line no-unused-vars
+  log('UNHANDLED ERROR', err && err.message);
+  if (!res.headersSent) res.status(500).json({ error: 'internal_error' });
 });
+process.on('unhandledRejection', r => log('UNHANDLED REJECTION', r && r.message ? r.message : String(r)));
+process.on('uncaughtException', e => log('UNCAUGHT EXCEPTION', e && e.message));
+
+let server = null;
+if (require.main === module) {
+  server = app.listen(PORT, () => {
+    log('START', `ArchiveTune Smart Audio Bridge on port ${PORT}`);
+    log('START', `Caches -> stream ${STREAM_CACHE_MB} MB | metadata ${META_CACHE_MB} MB | RAM guard ${MAX_RSS_MB} MB | min bitrate ${MIN_BITRATE_KBPS}kbps | key ${APP_KEY ? 'ON' : 'off'}`);
+  });
+  const shutdown = sig => {
+    log('SHUTDOWN', `${sig} received, closing`);
+    if (server) server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+module.exports = { app, AutoResetCache, streamLinkCache, metadataCache, pending, selectSongs, cleanQuery, buildCandidates, ensureResolved };
