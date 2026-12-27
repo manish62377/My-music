@@ -37,7 +37,7 @@ const META_TTL_MS = num(process.env.META_TTL_MIN, 720) * 60000;
 const PLAY_RESOLVE_MS = num(process.env.PLAY_RESOLVE_MS, 4000);  // /play waits this long for a link that is still being caught
 const MAX_WAIT_MS = 3000;
 const BG_CONCURRENCY = num(process.env.BG_CONCURRENCY, 4);        // background catches running at the same time
-const STREAM_CONTENT_TYPE = process.env.STREAM_CONTENT_TYPE || 'application/octet-stream';
+const STREAM_CONTENT_TYPE = process.env.STREAM_CONTENT_TYPE || '';   // empty = auto-detect audio/mp4 or audio/mpeg from URL
 const APP_KEY = process.env.APP_KEY || '';                         // optional shared secret (?k=...)
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(o => o.trim()).filter(Boolean);
 
@@ -482,19 +482,60 @@ function ensureResolved(song, priority) {
 // ============================================================================
 // 7. Routes
 // ============================================================================
+const BITCHORD_MANIFEST = {
+  id: 'custom.jiosaavn.bitchord',
+  name: 'JioSaavn 320kbps Bridge',
+  version: '4.1.0',
+  resources: ['search', 'stream'],
+  checkValidLossless: 0,
+  allowDownloads: 1,
+  settings: [
+    {
+      key: 'quality',
+      type: 'select',
+      default: 'high',
+      options: [
+        { label: 'High (320kbps AAC/M4A)', value: 'high' },
+        { label: 'Low (data saver)', value: 'low' }
+      ]
+    }
+  ]
+};
+
+function isBitChordRequest(req) {
+  if (req.query.format === 'bitchord') return true;
+  if (req.query.format === 'array') return false;
+  if (/^BitChord\//i.test(String(req.get('user-agent') || ''))) return true;
+  return Boolean(req.query.quality && !('wait' in req.query));
+}
+
+function guessAudioFormat(url) {
+  const clean = String(url || '').split('?')[0].toLowerCase();
+  if (clean.endsWith('.mp3')) return { format: 'mp3', container: 'mp3', codec: 'mp3', mimeType: 'audio/mpeg' };
+  if (clean.endsWith('.flac')) return { format: 'flac', container: 'flac', codec: 'flac', mimeType: 'audio/flac' };
+  return { format: 'mp4', container: 'mp4', codec: 'aac', mimeType: 'audio/mp4' };
+}
+
 app.get('/healthz', (req, res) => res.json({ ok: true }));   // light ping for Render / UptimeRobot (no key needed)
+app.get('/manifest.json', (req, res) => res.json(BITCHORD_MANIFEST));   // BitChord addon manifest
 
 app.get('/', (req, res) => {
   res.json({
     status: 'Online',
-    engine: 'ArchiveTune Smart Audio Bridge v4',
+    engine: 'ArchiveTune & BitChord Smart Audio Bridge v4.1',
+    bitchordManifest: '/manifest.json',
     caches: APP_KEY ? undefined : { streamLinks: streamLinkCache.stats(), metadata: metadataCache.stats() }
   });
 });
 
 app.get('/search', requireKey, searchLimiter, async (req, res) => {
   const raw = String(req.query.q || '').trim().slice(0, 200);
-  if (!raw) return res.status(400).json({ error: 'Query parameter "q" is required' });
+  const forBitChord = isBitChordRequest(req);
+  if (!raw) {
+    return forBitChord
+      ? res.json({ tracks: [] })
+      : res.status(400).json({ error: 'Query parameter "q" is required' });
+  }
   const waitMs = Math.min(MAX_WAIT_MS, Math.max(0, parseInt(req.query.wait, 10) || 0));
   const key = searchKeyOf(raw);
 
@@ -518,7 +559,9 @@ app.get('/search', requireKey, searchLimiter, async (req, res) => {
 
     const out = songs.slice(0, 10).map(s => {
       const c = streamLinkCache.get(s.id);
+      const kbps = c ? Math.round(c.bitrate / 1000) : 0;
       return {
+        id: s.id,
         videoId: s.id,
         title: s.title,
         artist: s.artists.join(', '),
@@ -526,17 +569,65 @@ app.get('/search', requireKey, searchLimiter, async (req, res) => {
         album: s.album,
         duration: s.duration,
         thumbnail: s.thumbnail,
+        artworkURL: s.thumbnail,
+        albumArtworkURL: s.thumbnail,
+        format: 'm4a',
+        audioQuality: kbps ? `${kbps}kbps` : '320kbps',
         year: s.year,
         ready: Boolean(c),
         bitrate: c ? c.bitrate : 0
       };
     });
     const ready = out.filter(o => o.ready).length;
-    log('SEARCH', `"${raw}" -> ${out.length} tracks, ${ready} ready (JioSaavn) ${ready ? '' : '=> app will start on YouTube'}`);
-    return res.json(out);
+    log('SEARCH', `"${raw}" (${forBitChord ? 'BitChord' : 'ArchiveTune'}) -> ${out.length} tracks, ${ready} ready`);
+    return res.json(forBitChord ? { tracks: out } : out);
   } catch (err) {
     log('SEARCH ERROR', `"${raw}": ${err.message}`);
-    return res.json([]);   // a clean empty list: the app simply falls back to YouTube
+    return res.json(forBitChord ? { tracks: [] } : []);   // clean empty list: app falls back to YouTube
+  }
+});
+
+// BitChord addon stream endpoint: returns JSON with direct verified HTTPS audio URL (or 404 on miss).
+app.get(['/stream/:songId', '/stream'], requireKey, playLimiter, async (req, res) => {
+  const id = String(req.params.songId || req.query.id || '').replace(/[^A-Za-z0-9_\-]/g, '');
+  if (!id) return res.status(400).json({ error: 'bad_id' });
+  try {
+    let entry = streamLinkCache.get(id);
+    if (entry) {
+      log('BITCHORD STREAM HIT', `JioSaavn ${entry.bitrate / 1000}kbps for ${id}`);
+    } else {
+      log('BITCHORD STREAM MISS', `${id}: resolving (waiting up to ${PLAY_RESOLVE_MS} ms)`);
+      entry = await Promise.race([ensureResolved({ id }, true), delay(PLAY_RESOLVE_MS, null)]);
+    }
+    if (!entry || !entry.url) {
+      return res.status(404).json({ error: 'Track not available on JioSaavn', id });
+    }
+    const fmt = guessAudioFormat(entry.url);
+    const kbps = Math.round((entry.bitrate || 320000) / 1000);
+    const useProxy = req.query.mode === 'proxy';
+    const host = req.get('host');
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const keyQs = APP_KEY ? `?k=${encodeURIComponent(APP_KEY)}` : '';
+    const streamUrl = useProxy && host
+      ? `${protocol}://${host}/play/${encodeURIComponent(id)}${keyQs}`
+      : entry.url;
+    return res.json({
+      url: streamUrl,
+      streamUrl,
+      id,
+      format: fmt.format,
+      container: fmt.container,
+      codec: fmt.codec,
+      mimeType: fmt.mimeType,
+      manifest: 'none',
+      quality: `${kbps}kbps`,
+      audioQuality: `${kbps}kbps`,
+      bitrate: entry.bitrate || 320000,
+      encrypted: false
+    });
+  } catch (err) {
+    log('BITCHORD STREAM ERROR', `${id}: ${err.message}`);
+    return res.status(500).json({ error: 'internal_error' });
   }
 });
 
@@ -576,7 +667,8 @@ async function serveStream(req, res, id, entry, canRetry) {
   }
 
   res.status(upstream.status);
-  res.setHeader('Content-Type', STREAM_CONTENT_TYPE);
+  const autoMime = guessAudioFormat(entry.url).mimeType;
+  res.setHeader('Content-Type', STREAM_CONTENT_TYPE || upstream.headers['content-type'] || autoMime);
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('X-Audio-Bitrate', String(entry.bitrate));
   res.setHeader('X-Stream-Source', 'jiosaavn-cache');
