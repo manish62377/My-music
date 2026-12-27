@@ -170,14 +170,19 @@ statsTimer.unref();
 // ============================================================================
 // 4. Rate limiting (never blocks cache hits)
 // ============================================================================
-const searchKeyOf = q => 'search:' + norm(q);
+const searchKeyOf = (q, artist = '', title = '') =>
+  'search:' + norm(q) + (artist ? '|a:' + norm(artist) : '') + (title ? '|t:' + norm(title) : '');
 
 const searchLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 100,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: req => metadataCache.has(searchKeyOf(String(req.query.q || '').trim())),   // cache hit = free
+  skip: req => metadataCache.has(searchKeyOf(
+    String(req.query.q || '').trim(),
+    String(req.query.artist || '').trim(),
+    String(req.query.title || '').trim()
+  )),   // cache hit = free
   handler: (req, res) => {
     log('RATE LIMIT', `search limit hit by ${req.ip}`);
     res.status(429).json({ error: 'too_many_requests' });
@@ -215,8 +220,8 @@ function gate(fn) {
 // ============================================================================
 // 5. Text helpers and song ranking (no covers, original artist only)
 // ============================================================================
-const VARIANT = /\b(remix|reprise|version|mix|acoustic|unplugged|instrumental|mashup|jukebox)\b/i;
-const BAD = /\b(cover|karaoke|slowed|reverb|lofi|lo-fi|ringtone|8d|sped up|nightcore|tribute|fan made|fanmade)\b/i;
+const VARIANT = /\b(remix|reprise|version|mix|acoustic|unplugged|instrumental|mashup|jukebox|rework|reload|revamp|club|edit)\b/i;
+const BAD = /\b(cover|covers|karaoke|slowed|reverb|lofi|lo-fi|ringtone|8d|sped up|nightcore|tribute|fan made|fanmade|recreat\w*|remake|rendition|made famous|in the style of|originally performed|soundalike|parody|whatsapp|status|chipmunk|bootleg|dj mix|flute version|piano version|guitar version|violin version|sitar version|female version|male version|sad version|chill mix|lofi flip)\b/i;
 const STOP = new Set(['official', 'audio', 'video', 'lyrics', 'lyrical', 'song', 'full', 'hd', 'from', 'the', 'a', 'of', 'and', 'feat', 'ft']);
 const MIN_SCORE = 40;
 
@@ -257,35 +262,85 @@ function artistMatches(song, wanted) {
   return list.some(a => nameMatches(a, song.artists));
 }
 
-function scoreSong(song, text) {
+function scoreSong(song, text, wantedArtist = '', wantedTitle = '') {
   const want = tokens(text);
   if (!want.length) return -1;
+  const titleNorm = norm(song.title);
+  const fullText = [song.title, song.album, song.artists.join(' '), song.label || ''].join(' ');
+  const qNorm = norm(text + ' ' + wantedTitle);
+
+  // Hard exclude covers, karaoke, slowed/reverb, lofi, remakes, tributes, etc. unless explicitly requested
+  const bad = BAD.exec(fullText);
+  if (bad && !qNorm.includes(norm(bad[0]))) return -1;
+
   const hay = ' ' + norm(song.title + ' ' + song.artists.join(' ') + ' ' + song.album) + ' ';
   const coverage = want.filter(w => hay.includes(' ' + w + ' ')).length / want.length;
   if (coverage < 0.6) return -1;
+
   let s = 50 * coverage;
-  const bad = BAD.exec(song.title + ' ' + song.album);
-  if (bad && !norm(text).includes(norm(bad[0]))) s -= 80;            // covers, karaoke, slowed, reverb, lofi, ringtone, 8D
-  if (isVariant(song.title) && !isVariant(text)) s -= 12;            // remix allowed, but after the original
-  if (song.label) s += 8;                                            // bonus only, never a filter
-  s += Math.min(10, 1.2 * Math.log10(song.playCount || 1));
+  if (isVariant(song.title) && !isVariant(text + ' ' + wantedTitle)) s -= 25;
+
+  // Strongly prefer exact clean title match (helps "Oh Ho Ho Ho" beat "Oh Ho Ho Ho (Remix)")
+  const targetTitle = norm(cleanQuery(wantedTitle || text));
+  if (targetTitle && titleNorm === targetTitle) s += 15;
+  else if (targetTitle && titleNorm.startsWith(targetTitle + ' ') && isVariant(song.title)) s -= 5;
+
+  // Strongly prefer the requested artist (BitChord sends ?artist=...)
+  if (wantedArtist && artistMatches(song, wantedArtist)) s += 30;
+
+  if (song.label) s += 8;
+  // Popularity carries real weight so the famous original always beats obscure re-uploads/covers
+  s += Math.min(20, 2.5 * Math.log10(song.playCount || 1));
   return s;
 }
 
-// keep what the user asked for, lock the ORIGINAL artist (earliest release among the first clean matches)
-function selectSongs(songs, rawQuery) {
-  const text = (cleanQuery(rawQuery) + ' ' + variantWord(rawQuery)).trim();
-  const scored = songs.map(s => ({ s, sc: scoreSong(s, text) })).filter(x => x.sc >= MIN_SCORE);
+// Keep only original/main tracks: lock onto requested artist (if provided), else pick the most
+// popular & earliest non-variant original across ALL scored candidates (not an unsorted top 3).
+function selectSongs(songs, rawQuery, wantedArtist = '', wantedTitle = '') {
+  const baseQuery = wantedTitle ? `${wantedTitle} ${wantedArtist}`.trim() : rawQuery;
+  const text = (cleanQuery(baseQuery) + ' ' + variantWord(rawQuery)).trim();
+  const scored = songs
+    .map(s => ({ s, sc: scoreSong(s, text, wantedArtist, wantedTitle) }))
+    .filter(x => x.sc >= MIN_SCORE)
+    .sort((a, b) => b.sc - a.sc);
   if (!scored.length) return [];
-  const firstClean = scored.filter(x => !isVariant(x.s.title)).slice(0, 3);
-  let kept = scored;
-  if (firstClean.length) {
-    const yr = x => x.s.year || 9999;
-    const top = firstClean.reduce((a, b) => (yr(b) < yr(a) ? b : a));
-    const lock = top.s.artists.slice(0, 1);
-    kept = scored.filter(x => artistMatches(x.s, lock));
+
+  const cleanMatches = scored.filter(x => !isVariant(x.s.title));
+  const pool = cleanMatches.length ? cleanMatches : scored;
+
+  // 1. If BitChord gave an explicit artist and we have matching tracks, strictly keep them.
+  if (wantedArtist) {
+    const byWanted = pool.filter(x => artistMatches(x.s, wantedArtist));
+    if (byWanted.length) {
+      return byWanted.sort((a, b) => b.sc - a.sc).map(x => x.s).slice(0, 10);
+    }
   }
-  return kept.sort((a, b) => b.sc - a.sc).map(x => x.s).slice(0, 10);
+
+  // 2. Otherwise pick the original artist from the best-scoring clean candidates,
+  //    preferring high playCount (real hit) and earlier release year (not a newer cover).
+  const topCandidates = pool.slice(0, 5);
+  const maxPlays = Math.max(...topCandidates.map(x => x.s.playCount || 0), 1);
+  const bestOriginal = topCandidates.reduce((best, cur) => {
+    const curRank = cur.sc + (cur.s.playCount / maxPlays) * 10;
+    const bestRank = best.sc + (best.s.playCount / maxPlays) * 10;
+    if (Math.abs(curRank - bestRank) <= 5 && cur.s.year && best.s.year && cur.s.year !== best.s.year) {
+      return cur.s.year < best.s.year ? cur : best;
+    }
+    return curRank > bestRank ? cur : best;
+  });
+
+  const lock = bestOriginal.s.artists.slice(0, 1);
+  const locked = scored.filter(x => artistMatches(x.s, lock));
+  const finalList = locked.length ? locked : scored;
+  return finalList
+    .sort((a, b) => {
+      const av = isVariant(a.s.title) && !isVariant(text) ? 1 : 0;
+      const bv = isVariant(b.s.title) && !isVariant(text) ? 1 : 0;
+      if (av !== bv) return av - bv;
+      return b.sc - a.sc;
+    })
+    .map(x => x.s)
+    .slice(0, 10);
 }
 
 // ============================================================================
@@ -341,7 +396,7 @@ function mapSumitSong(s) {
 async function searchSaavn(q) {
   try {
     const { data } = await api.get(SAAVN_BASE, {
-      params: { __call: 'search.getResults', _format: 'json', _marker: '0', api_version: '4', ctx: 'web6dot0', q, p: 1, n: 20 },
+      params: { __call: 'search.getResults', _format: 'json', _marker: '0', api_version: '4', ctx: 'web6dot0', q, p: 1, n: 30 },
       headers: HEADERS
     });
     return (data && Array.isArray(data.results) ? data.results : []).filter(s => s && s.id).map(mapSaavnSong);
@@ -352,7 +407,7 @@ async function searchSaavn(q) {
 }
 async function searchSumit(q) {
   try {
-    const { data } = await api.get(SUMIT_BASE + '/search/songs', { params: { query: q, limit: 20 } });
+    const { data } = await api.get(SUMIT_BASE + '/search/songs', { params: { query: q, limit: 30 } });
     const r = data && data.data && Array.isArray(data.data.results) ? data.data.results : [];
     return r.filter(s => s && s.id).map(mapSumitSong);
   } catch (err) {
@@ -530,6 +585,8 @@ app.get('/', (req, res) => {
 
 app.get('/search', requireKey, searchLimiter, async (req, res) => {
   const raw = String(req.query.q || '').trim().slice(0, 200);
+  const wantedArtist = String(req.query.artist || '').trim().slice(0, 120);
+  const wantedTitle = String(req.query.title || '').trim().slice(0, 120);
   const forBitChord = isBitChordRequest(req);
   if (!raw) {
     return forBitChord
@@ -537,15 +594,15 @@ app.get('/search', requireKey, searchLimiter, async (req, res) => {
       : res.status(400).json({ error: 'Query parameter "q" is required' });
   }
   const waitMs = Math.min(MAX_WAIT_MS, Math.max(0, parseInt(req.query.wait, 10) || 0));
-  const key = searchKeyOf(raw);
+  const key = searchKeyOf(raw, wantedArtist, wantedTitle);
 
   try {
     let songs = metadataCache.get(key);
     if (songs) {
       log('META CACHE HIT', `"${raw}" (${songs.length} tracks)`);
     } else {
-      log('META CACHE MISS', `searching JioSaavn for "${raw}"`);
-      songs = selectSongs(await fetchSongs(raw), raw);
+      log('META CACHE MISS', `searching JioSaavn for "${raw}"${wantedArtist ? ` [artist=${wantedArtist}]` : ''}`);
+      songs = selectSongs(await fetchSongs(raw), raw, wantedArtist, wantedTitle);
       if (songs.length) metadataCache.set(key, songs);
     }
 
